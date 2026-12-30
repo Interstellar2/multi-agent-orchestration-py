@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from api.routers import chat, session, stats
 from core.llm.observability import JsonlSink, configure_sink
@@ -51,6 +51,5 @@ async def health():
     return {"status": "ok"}
 
 
-@app.get("/")
-async def serve_index():
-    return FileResponse("web/index.html")
+# 前端静态资源（web/ 目录；必须在 API 路由之后注册，/api/* 优先匹配）
+app.mount("/", StaticFiles(directory="web", html=True), name="web")

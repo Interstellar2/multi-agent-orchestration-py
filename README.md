@@ -763,12 +763,32 @@ Provider 通过环境变量切换：
 ## 测试
 
 ```bash
-python -m pytest tests/ -q
+python -m pytest tests/ -q          # 后端：40 例
+node --test tests/frontend/*.mjs    # 前端纯函数：24 例（Node 18+，零依赖）
 ```
 
-26 个用例覆盖：模式注册表、四模式统一 AskResult 契约（含 fastpath 与跨法域）、
-CallRecorder 埋点（含嵌套上下文与工厂包装）、`/api/modes` 端点、benchmark 指标汇总。
-全部使用 FakeLLM/FakeAgent 替身，不依赖真实 LLM 与 ES，可离线运行。
+后端 40 个用例覆盖：模式注册表、四模式统一 AskResult 契约（含 fastpath 与跨法域）、
+CallRecorder 三维度埋点、Sink 持久化、聚合统计、`/api/modes` 与 `/api/stats` 端点、
+benchmark 指标汇总。全部使用 FakeLLM/FakeAgent 替身，不依赖真实 LLM 与 ES，可离线运行。
+
+前端测试（node:test）覆盖纯逻辑模块：`web/js/events.js`（事件契约渲染映射）、
+`sse.js`（半包/粘包解析）、`store.js`（持久化与节流写）、`util.js`（escapeHtml/throttle）、
+`api.js`（streamChat 事件流与错误路径，注入假 fetch）。
+
+---
+
+## 前端结构
+
+无构建工具的原生 ES Modules（`web/js/`，经 `api/main.py` 的 StaticFiles 挂载提供）：
+
+| 模块 | 职责 |
+|------|------|
+| `events.js` | 后端 ChatEvent 契约常量 + 标签渲染（唯一映射点） |
+| `sse.js` | SSE 字节流增量解析（半包/粘包） |
+| `store.js` | 会话状态 + localStorage 节流持久化 |
+| `api.js` | 全部后端请求封装（streamChat 为异步生成器） |
+| `util.js` | escapeHtml（含属性场景）+ throttle |
+| `app.js` | DOM 绑定与流程编排；AI 气泡增量渲染（chunk 只做 O(1) 文本追加） |
 
 ---
 
