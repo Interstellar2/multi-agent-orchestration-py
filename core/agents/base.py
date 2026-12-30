@@ -343,6 +343,53 @@ class Agent(ABC):
             except json.JSONDecodeError:
                 pass
 
+        # 尝试提取第一个花括号平衡的 JSON 对象
+        # （兼容模型一次输出多个 JSON 的场景，如 qwen 连发两次 tool call）
+        return Agent._extract_balanced_json(text)
+
+    @staticmethod
+    def _extract_balanced_json(text: str) -> Optional[Dict[str, Any]]:
+        """
+        扫描文本，提取第一个花括号平衡的 JSON 对象。
+
+        与正则宽松匹配的区别：能正确处理嵌套对象（如 arguments 内部还有 dict），
+        且能跳过无法解析的对象继续向后扫描。
+        """
+        start = text.find("{")
+        while start != -1:
+            depth = 0
+            end = -1
+            in_string = False
+            escape = False
+            for i in range(start, len(text)):
+                ch = text[i]
+                if escape:
+                    escape = False
+                    continue
+                if ch == "\\" and in_string:
+                    escape = True
+                    continue
+                if ch == '"':
+                    in_string = not in_string
+                    continue
+                if in_string:
+                    continue
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i
+                        break
+            if end == -1:
+                return None
+            try:
+                data = json.loads(text[start:end + 1])
+                if isinstance(data, dict) and "tool" in data and "arguments" in data:
+                    return data
+            except json.JSONDecodeError:
+                pass
+            start = text.find("{", end + 1)
         return None
 
     def __repr__(self):

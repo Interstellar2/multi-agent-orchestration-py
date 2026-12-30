@@ -1,11 +1,11 @@
 """API 请求/响应模型"""
-from typing import Literal, Optional
+from typing import Optional
 from pydantic import BaseModel, Field
 
 
 class ChatRequest(BaseModel):
     query: str = Field(..., description="用户问题")
-    mode: Literal["intent", "supervisor", "semantic"] = Field(default="semantic", description="路由模式")
+    mode: str = Field(default="semantic", description="路由模式（见 GET /api/modes）")
     session_id: Optional[str] = Field(default=None, description="会话 ID（不传则新建单轮 Stateless）")
     stream: bool = Field(default=True, description="是否启用流式输出（暂未严格区分，默认 SSE 即流式）")
 

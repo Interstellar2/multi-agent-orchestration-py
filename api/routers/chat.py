@@ -1,9 +1,9 @@
-"""聊天 SSE 端点"""
+"""聊天 SSE 端点与模式列表端点"""
 import asyncio
 import uuid
 from typing import AsyncGenerator
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sse_starlette.sse import EventSourceResponse
 
 from api.deps import get_session_store
@@ -13,6 +13,21 @@ from core.session import SessionStore
 from domains.hk_law.main import HKLawSystem
 
 router = APIRouter()
+
+
+def _available_modes() -> list:
+    """从 HKLawSystem 模式注册表读取可用模式（描述用于前端展示）。"""
+    system = HKLawSystem(model_type=ModelType.GPT_4O_MINI)
+    return [
+        {"name": name, "description": s.description}
+        for name, s in system.modes.items()
+    ]
+
+
+@router.get("/modes")
+async def list_modes():
+    """列出全部可用路由模式（前端模式选择器数据源）。"""
+    return _available_modes()
 
 
 async def _chat_event_generator(
@@ -84,9 +99,14 @@ async def chat(
       - done:    完成（含最终 output 前 500 字摘要）
       - error:   错误
     """
-    session_id = req.session_id or f"stateless-{uuid.uuid4().hex[:8]}"
     system = HKLawSystem(model_type=ModelType.GPT_4O_MINI, session_store=store)
+    if req.mode not in system.modes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown mode: {req.mode}. Available: {list(system.modes.keys())}",
+        )
 
+    session_id = req.session_id or f"stateless-{uuid.uuid4().hex[:8]}"
     return EventSourceResponse(
         _chat_event_generator(
             system=system,

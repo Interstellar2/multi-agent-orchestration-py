@@ -1,24 +1,24 @@
 """
 DomainSystem —— 多法域多 Agent 系统的可复用基类（支持多轮对话）。
 
-将 HKLawSystem 中的通用路由逻辑（意图识别、Supervisor、语义分析）提取为抽象基类，
-新增 Domain 只需实现 agent_factory 和 domain_descriptions 即可。
+模式分发基于注册表（domains/hk_law/modes.py）：每个 RouteStrategy 实现一种
+编排模式并返回统一的 AskResult。新增模式只需注册新策略，ask() 不再增长 if/elif。
 
 多轮对话能力：
   - 通过 ConversationManager 管理历史窗口和持久化
-  - Fast-Path 法域锁定优化连续追问
+  - Fast-Path 法域锁定优化连续追问（仅对 supports_fastpath 的模式生效）
   - 支持 /new 切换会话
 """
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from core.llm.model_type import ModelType
-from core.routing.condition import ConditionRouter
-from core.routing.intent import IntentClassifier, LegalQueryAnalyzer
+from core.llm.observability import record_llm_calls
 from core.session import ConversationManager, SessionStore, InMemorySessionStore
-from core.workflows import team_supervisor_graph_workflow
+from domains.hk_law.modes import RouteStrategy, build_mode_registry
+from domains.hk_law.results import AskResult
 from core.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -29,7 +29,10 @@ class DomainSystem(ABC):
     多法域多 Agent 系统的抽象基类（多轮对话版）。
 
     子类需要实现：
-      - _create_agent(domain: str) -> Agent  创建指定法域的 Agent 实例
+      - _create_agent(domain: str) -> Agent            创建指定法域的 Agent 实例
+    可选实现：
+      - _create_single_loop_agent() -> Agent           支持 single_loop 模式
+      - _extra_mode_strategies() -> List[type]         注册自定义模式策略
     """
 
     def __init__(
@@ -44,31 +47,79 @@ class DomainSystem(ABC):
         self.domains = domains
         self._domain_descriptions = domain_descriptions
         self._agents: Dict[str, Any] = {}
+        self._single_loop_agent: Optional[Any] = None
         self._event_callback = event_callback
+        self._modes: Dict[str, RouteStrategy] = build_mode_registry(
+            self._extra_mode_strategies()
+        )
         self.session_manager = ConversationManager(
             store=session_store or InMemorySessionStore(),
             max_turns=10,
         )
         logger.info(
-            f"[{self.__class__.__name__}] 初始化完成 | model={model_type.value} domains={domains}"
+            f"[{self.__class__.__name__}] 初始化完成 | model={model_type.value} "
+            f"domains={domains} modes={list(self._modes.keys())}"
         )
+
+    # ------------------------------------------------------------------
+    # 子类钩子
+    # ------------------------------------------------------------------
 
     @abstractmethod
     def _create_agent(self, domain: str):
         """创建指定法域的 Agent 实例。子类必须实现。"""
         ...
 
-    def _get_agent(self, domain: str):
-        """懒加载 Agent 实例，并注入当前 event_callback。"""
+    def _create_single_loop_agent(self):
+        """创建单主循环 + Skills 模式的 Agent。默认不支持，子类可覆盖。"""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} 未实现单主循环模式（_create_single_loop_agent）"
+        )
+
+    def _extra_mode_strategies(self) -> List[type]:
+        """子类可返回额外的 RouteStrategy 类列表以注册自定义模式。"""
+        return []
+
+    # ------------------------------------------------------------------
+    # 供 RouteStrategy 使用的公共访问器
+    # ------------------------------------------------------------------
+
+    @property
+    def modes(self) -> Dict[str, RouteStrategy]:
+        """模式注册表（name -> strategy）"""
+        return self._modes
+
+    @property
+    def domain_descriptions(self) -> Dict[str, str]:
+        return self._domain_descriptions
+
+    def get_agent(self, domain: str):
+        """懒加载法域 Agent 实例，并注入当前 event_callback。"""
         if domain not in self._agents:
             self._agents[domain] = self._create_agent(domain)
-        # 确保已存在的 agent 也能收到最新的 callback（支持 API 层复用）
         if hasattr(self._agents[domain], "event_callback"):
             self._agents[domain].event_callback = self._event_callback
         return self._agents[domain]
 
+    def get_single_loop_agent(self):
+        """懒加载单主循环 Agent，并注入当前 event_callback。"""
+        if self._single_loop_agent is None:
+            self._single_loop_agent = self._create_single_loop_agent()
+        if hasattr(self._single_loop_agent, "event_callback"):
+            self._single_loop_agent.event_callback = self._event_callback
+        return self._single_loop_agent
+
+    @property
+    def event_callback(self):
+        """当前事件回调（供 RouteStrategy 透传给底层组件）"""
+        return self._event_callback
+
+    async def emit(self, event_type: str, data: Dict[str, Any]) -> None:
+        """供策略推送事件（与 _emit 相同，公开给 RouteStrategy 使用）。"""
+        await self._emit(event_type, data)
+
     @staticmethod
-    def _history_to_text(history: Optional[List[BaseMessage]]) -> str:
+    def history_to_text(history: Optional[List[BaseMessage]]) -> str:
         """将 BaseMessage 列表转换为意图识别器可读的文本。"""
         if not history:
             return ""
@@ -81,188 +132,7 @@ class DomainSystem(ABC):
         return "\n".join(lines[-6:])  # 只取最近 3 轮 human+ai
 
     # ------------------------------------------------------------------
-    # 三种模式（均支持多轮历史）
-    # ------------------------------------------------------------------
-
-    async def ask_intent_condition(
-        self,
-        query: str,
-        history: Optional[List[BaseMessage]] = None,
-        session_id: Optional[str] = None,
-    ) -> Dict:
-        """
-        模式一：意图识别 + 条件路由。
-        先识别法域，再调用对应 Agent。
-        """
-        logger.info(f"[{self.__class__.__name__}] 模式=intent | query={query[:80]}")
-
-        # 1. 意图识别（注入历史文本做上下文感知）
-        classifier = IntentClassifier(
-            intents=self.domains,
-            intent_descriptions=self._domain_descriptions,
-            model_type=self.model_type,
-        )
-        history_text = self._history_to_text(history)
-        intent_result = await classifier.classify(query, history=history_text)
-        await self._emit("intent", {
-            "domain": intent_result.intent,
-            "confidence": intent_result.confidence,
-            "reason": intent_result.reason,
-        })
-
-        default_domain = self.domains[0] if self.domains else None
-        router = ConditionRouter.from_intent_map(
-            {d: d for d in self.domains},
-            default=default_domain,
-        )
-        target = router.route(intent_result.intent)
-
-        # 2. 执行 Agent（注入多轮历史）
-        agent = self._get_agent(target)
-        output = await agent.run(query, history=history)
-
-        logger.info(
-            f"[{self.__class__.__name__}] 模式=intent 完成 | domain={target} "
-            f"confidence={intent_result.confidence}"
-        )
-        return {
-            "mode": "intent_condition",
-            "intent": intent_result.intent,
-            "confidence": intent_result.confidence,
-            "reason": intent_result.reason,
-            "domain": target,
-            "output": output,
-        }
-
-    async def ask_supervisor(
-        self,
-        query: str,
-        history: Optional[List[BaseMessage]] = None,
-        max_rounds: int = 2,
-    ) -> Dict:
-        """
-        模式二：Team Supervisor（LangGraph 版）。
-        Supervisor 动态决定调用哪个法域 Agent，支持多轮（如法域交叉问题）。
-        """
-        logger.info(f"[{self.__class__.__name__}] 模式=supervisor | query={query[:80]}")
-        agent_instances = [self._get_agent(d) for d in self.domains]
-        result = await team_supervisor_graph_workflow(
-            query,
-            agents=agent_instances,
-            supervisor_model=self.model_type,
-            max_rounds=max_rounds,
-            history=history,
-            event_callback=self._event_callback,
-        )
-        logger.info(
-            f"[{self.__class__.__name__}] 模式=supervisor 完成 | "
-            f"history={result.get('called_agents')}"
-        )
-        return result
-
-    async def ask_semantic(
-        self,
-        query: str,
-        history: Optional[List[BaseMessage]] = None,
-        max_rounds: int = 2,
-    ) -> Dict:
-        """
-        模式三：语义分析 + 智能路由。
-
-        流程：
-          1. LegalQueryAnalyzer 解析用户问题（法域、法条、语义改写）
-          2. 单法域问题：直接路由到对应 Agent，使用改写后的查询做 RAG
-          3. 跨法域问题：仅调度涉及的法域 Agent，通过 Supervisor 协作
-        """
-        logger.info(f"[{self.__class__.__name__}] 模式=semantic | query={query[:80]}")
-
-        analyzer = LegalQueryAnalyzer(
-            domains=self.domains,
-            domain_descriptions=self._domain_descriptions,
-            model_type=self.model_type,
-        )
-        history_text = self._history_to_text(history)
-        analysis = await analyzer.analyze(query, history=history_text)
-        await self._emit("semantic", {
-            "intent": analysis.intent,
-            "jurisdictions": analysis.jurisdictions,
-            "statutes": analysis.statutes,
-            "rewritten_query": analysis.rewritten_query,
-            "is_cross_domain": analysis.is_cross_domain,
-            "confidence": analysis.confidence,
-            "reason": analysis.reason,
-        })
-
-        # 单法域：直接路由（最优路径）
-        if not analysis.is_cross_domain and len(analysis.jurisdictions) == 1:
-            target = analysis.jurisdictions[0]
-            agent = self._get_agent(target)
-            output = await agent.run(
-                query,
-                history=history,
-                rewritten_query=analysis.rewritten_query,
-                statutes=analysis.statutes,
-            )
-            logger.info(
-                f"[{self.__class__.__name__}] 模式=semantic 完成 | routing=direct "
-                f"domain={target} intent={analysis.intent} confidence={analysis.confidence}"
-            )
-            return {
-                "mode": "semantic",
-                "routing": "direct",
-                "intent": analysis.intent,
-                "jurisdictions": analysis.jurisdictions,
-                "statutes": analysis.statutes,
-                "rewritten_query": analysis.rewritten_query,
-                "is_cross_domain": analysis.is_cross_domain,
-                "confidence": analysis.confidence,
-                "reason": analysis.reason,
-                "domain": target,
-                "output": output,
-            }
-
-        # 跨法域：走 Supervisor，仅调度涉及法域
-        involved_domains = [d for d in analysis.jurisdictions if d in self.domains]
-        if not involved_domains:
-            involved_domains = self.domains[:1]
-            analysis.is_cross_domain = False
-
-        involved_agents = [self._get_agent(d) for d in involved_domains]
-
-        enhanced_query = (
-            f"[语义分析] 该问题涉及法域：{', '.join(analysis.jurisdictions)}；"
-            f"涉及法条：{', '.join(analysis.statutes) if analysis.statutes else '未明确'}；"
-            f"核心意图：{analysis.intent}。\n\n"
-            f"[原始问题] {query}"
-        )
-
-        result = await team_supervisor_graph_workflow(
-            enhanced_query,
-            agents=involved_agents,
-            supervisor_model=self.model_type,
-            max_rounds=max_rounds,
-            history=history,
-            event_callback=self._event_callback,
-        )
-        logger.info(
-            f"[{self.__class__.__name__}] 模式=semantic 完成 | routing=supervisor "
-            f"domains={involved_domains} history={result.get('called_agents')}"
-        )
-        result["mode"] = "semantic"
-        result["routing"] = "supervisor"
-        result["semantic_analysis"] = {
-            "intent": analysis.intent,
-            "jurisdictions": analysis.jurisdictions,
-            "statutes": analysis.statutes,
-            "rewritten_query": analysis.rewritten_query,
-            "is_cross_domain": analysis.is_cross_domain,
-            "confidence": analysis.confidence,
-            "reason": analysis.reason,
-        }
-        return result
-
-    # ------------------------------------------------------------------
-    # 统一入口（多轮对话核心逻辑）
+    # 内部辅助
     # ------------------------------------------------------------------
 
     async def _emit(self, event_type: str, data: Dict[str, Any]) -> None:
@@ -273,22 +143,31 @@ class DomainSystem(ABC):
             except Exception as exc:
                 logger.debug(f"[{self.__class__.__name__}] event_callback 异常（忽略）: {exc}")
 
+    # ------------------------------------------------------------------
+    # 统一入口
+    # ------------------------------------------------------------------
+
     async def ask(
         self,
         query: str,
         mode: str = "intent",
         session_id: Optional[str] = None,
         event_callback=None,
-    ) -> Dict:
+    ) -> AskResult:
         """
-        统一入口（支持多轮对话）。
+        统一入口（支持多轮对话，返回统一 AskResult）。
 
         Args:
             query: 用户问题
-            mode: "intent" / "supervisor" / "semantic"
+            mode: 模式名（见 self.modes，如 "intent" / "supervisor" / "semantic" / "single_loop"）
             session_id: 会话 ID（None 表示单轮 Stateless）
             event_callback: 可选的事件回调（用于 SSE 推送）
         """
+        if mode not in self._modes:
+            raise ValueError(
+                f"Unknown mode: {mode}. Use one of: {list(self._modes.keys())}"
+            )
+
         if event_callback is not None:
             self._event_callback = event_callback
 
@@ -315,57 +194,58 @@ class DomainSystem(ABC):
         if session_id:
             history = await self.session_manager.load_history(session_id)
 
-        # 2. Fast-Path 法域锁定（仅 intent/semantic 模式）
+        strategy = self._modes[mode]
+
+        # 2. Fast-Path 法域锁定（仅 supports_fastpath 的模式）
         fast_domain = None
-        if session_id and mode in ("intent", "semantic"):
-            fast_domain = await self.session_manager.check_fast_path_async(
-                session_id, query
-            )
+        if session_id and strategy.supports_fastpath:
+            fast_domain = await self.session_manager.check_fast_path_async(session_id, query)
 
-        # 3. 执行当前轮
-        if fast_domain and fast_domain in self.domains:
-            # Fast-Path：跳过意图识别，直接命中法域
-            logger.info(f"[{self.__class__.__name__}] FastPath 命中 | domain={fast_domain}")
-            await self._emit("fastpath", {"domain": fast_domain})
-            agent = self._get_agent(fast_domain)
-            output = await agent.run(query, history=history)
-            result = {
-                "mode": f"{mode}_fastpath",
-                "domain": fast_domain,
-                "output": output,
-                "fastpath": True,
-            }
-        elif mode == "intent":
-            result = await self.ask_intent_condition(
-                query, history=history, session_id=session_id
-            )
-        elif mode == "supervisor":
-            result = await self.ask_supervisor(query, history=history)
-        elif mode == "semantic":
-            result = await self.ask_semantic(query, history=history)
-        else:
-            raise ValueError(
-                f"Unknown mode: {mode}. Use 'intent', 'supervisor' or 'semantic'."
-            )
+        # 3. 执行当前轮（带 LLM 调用观测）
+        with record_llm_calls() as recorder:
+            if fast_domain and fast_domain in self.domains:
+                logger.info(f"[{self.__class__.__name__}] FastPath 命中 | domain={fast_domain}")
+                await self._emit("fastpath", {"domain": fast_domain})
+                agent = self.get_agent(fast_domain)
+                output = await agent.run(query, history=history)
+                result = AskResult(
+                    mode=f"{mode}_fastpath",
+                    output=output,
+                    hit_domains=[fast_domain],
+                    route_trace=[],
+                    metrics={"fastpath": True},
+                )
+            else:
+                result = await strategy.ask(self, query, history=history)
 
-        await self._emit("done", {"mode": mode, "domain": result.get("domain"), "output": result["output"][:500]})
+        result.metrics["llm_calls"] = len(recorder.records)
+        result.metrics["llm_latency_ms"] = round(recorder.total_latency_ms, 1)
+        if fast_domain:
+            result.metrics["fastpath"] = True
+
+        await self._emit("done", {
+            "mode": result.mode,
+            "domains": result.hit_domains,
+            "output": result.output[:500],
+        })
 
         # 4. 保存当前轮到 Session
         if session_id:
-            domain = result.get("domain", result.get("semantic_analysis", {}).get("jurisdictions", ["unknown"])[0])
-            confidence = result.get("confidence", result.get("semantic_analysis", {}).get("confidence", 0.0))
+            confidence = result.confidence if result.confidence is not None else 0.0
             await self.session_manager.append_turn(
                 session_id, "human", query, metadata={"mode": mode}
             )
             await self.session_manager.append_turn(
                 session_id,
                 "ai",
-                result["output"],
+                result.output,
                 metadata={
-                    "domain": domain,
-                    "mode": mode,
+                    "domain": result.hit_domains[0] if result.hit_domains else "unknown",
+                    "hit_domains": result.hit_domains,
+                    "mode": result.mode,
                     "confidence": confidence,
-                    "fastpath": result.get("fastpath", False),
+                    "fastpath": result.metrics.get("fastpath", False),
+                    "llm_calls": result.metrics.get("llm_calls", 0),
                     "events": request_events,
                 },
             )

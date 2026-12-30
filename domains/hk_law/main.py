@@ -60,6 +60,16 @@ class HKLawSystem(DomainSystem):
         """创建指定法域的 HKLawAgent 实例。"""
         return get_hk_law_agent(domain, model_type=self.model_type)
 
+    def _create_single_loop_agent(self):
+        """创建单主循环 + Skills 模式的 Agent（法域路由/RAG 均折叠进主循环）。"""
+        from domains.hk_law.single_loop import HKLawSingleLoopAgent
+
+        return HKLawSingleLoopAgent(
+            domains=self.domains,
+            domain_descriptions=self._domain_descriptions,
+            model_type=self.model_type,
+        )
+
 
 async def demo():
     """演示：香港法律多 Agent 系统（含语义分析模式）"""
@@ -75,6 +85,10 @@ async def demo():
         ("semantic", "我的邻居经常在半夜制造噪音，我可以报警吗？这属于刑事罪行吗？"),
         # 语义分析模式（跨法域：公司 + 雇佣）
         ("semantic", "我被公司解雇，同时公司还欠我两个月工资，我该怎么办？"),
+        # 单主循环 + Skills 模式（与上面三个模式同题对比）
+        ("single_loop", "我在公司工作了3年，今天被老板突然解雇，没有给任何通知，我可以追讨什么赔偿？"),
+        ("single_loop", "我的邻居经常在半夜制造噪音，我可以报警吗？这属于刑事罪行吗？"),
+        ("single_loop", "我被公司解雇，同时公司还欠我两个月工资，我该怎么办？"),
     ]
 
     for mode, query in test_cases:
@@ -84,32 +98,23 @@ async def demo():
 
         result = await system.ask(query, mode=mode)
 
-        if mode == "intent":
-            logger.info(f"识别法域: {result['domain']} (置信度: {result['confidence']}) | 理由: {result['reason']}")
+        if result.mode.startswith("intent"):
+            logger.info(f"识别法域: {result.hit_domains} | 置信度: {result.confidence}")
 
-        if mode == "semantic":
-            if result.get("routing") == "direct":
-                logger.info(
-                    f"[语义分析] 法域: {result['jurisdictions']} | 意图: {result['intent']} | "
-                    f"跨域: {result['is_cross_domain']} | 置信度: {result['confidence']}"
-                )
-                logger.info(f"[改写查询] {result['rewritten_query']}")
-                if result.get("statutes"):
-                    logger.info(f"[涉及法条] {result['statutes']}")
-                logger.info(f"[路由策略] 单法域直达 -> {result['domain']}")
-            else:
-                sa = result.get("semantic_analysis", {})
-                logger.info(
-                    f"[语义分析] 法域: {sa.get('jurisdictions')} | 意图: {sa.get('intent')} | "
-                    f"跨域: {sa.get('is_cross_domain')}"
-                )
-                logger.info(f"[路由策略] Supervisor 跨域协作 | 历史: {result.get('called_agents')}")
+        if result.mode.startswith("semantic"):
+            logger.info(f"[语义分析] extra: {result.extra}")
 
-        logger.info(f"[回答] {result['output']}")
+        if result.mode.startswith("single_loop"):
+            logger.info(
+                f"[单主循环] 检索法域: {result.hit_domains} | "
+                f"加载 skills: {result.extra.get('skills_loaded')}"
+            )
 
-        if mode in ("supervisor", "semantic") and result.get("history"):
-            history_str = [f"Round {s['round']}: {s['agent']}" for s in result['history']]
-            logger.info(f"调用历史: {history_str}")
+        trace = " -> ".join(f"{s.actor}:{s.step}" for s in result.route_trace)
+        logger.info(f"[轨迹] {trace or '(fastpath)'}")
+        logger.info(f"[指标] llm_calls={result.metrics.get('llm_calls')} "
+                    f"latency={result.metrics.get('llm_latency_ms')}ms")
+        logger.info(f"[回答] {result.output}")
 
 
 if __name__ == "__main__":

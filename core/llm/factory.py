@@ -74,7 +74,9 @@ class LLMFactory:
             )
 
         logger.debug(f"[LLMFactory] 获取模型: {model_type.value}")
-        return self._models[model_type]
+        # 返回带调用观测的包装模型（默认零开销，record_llm_calls 上下文中自动埋点）
+        from core.llm.observability import wrap_llm
+        return wrap_llm(self._models[model_type], model_type.value)
 
     def register_model(self, model_type: Union[str, ModelType], model: BaseChatModel) -> None:
         """动态注册新模型"""

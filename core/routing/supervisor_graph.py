@@ -59,7 +59,9 @@ def create_coordinator_node(
     根据当前 State 决定下一步走向哪个 Agent，或 END。
     """
     agent_names = [a.name for a in agents]
-    goto_type = Literal[tuple(agent_names + ["END"])]
+    # 注意：这里的字面量会被 LangGraph 读取用于校验动态边，
+    # 必须使用已注册的节点名 "end"，不能写 "END"（END 常量不是节点名）
+    goto_type = Literal[tuple(agent_names + ["end"])]
 
     async def _emit(event_type: str, data: Dict[str, Any]) -> None:
         if event_callback is not None:
@@ -73,12 +75,12 @@ def create_coordinator_node(
         # 防循环：超过最大轮数直接结束
         if round_num >= max_rounds:
             logger.info(f"[SupervisorGraph] 达到最大轮数 {max_rounds}，结束")
-            return Command(goto="END")
+            return Command(goto="end")
 
         available = [a for a in agents if a.name not in state["called_agents"]]
         if not available:
             logger.info("[SupervisorGraph] 所有 Agent 已调用，结束")
-            return Command(goto="END")
+            return Command(goto="end")
 
         # 复用公共 PromptBuilder
         accumulated = AgentExecutionEngine.format_accumulated_outputs(state["outputs"])
@@ -110,7 +112,7 @@ def create_coordinator_node(
 
         if decision.next == "END" or decision.next not in agent_names:
             logger.info("[SupervisorGraph] 收到 END 或无效目标，结束")
-            return Command(goto="END")
+            return Command(goto="end")
 
         # 这里不执行 Agent，只决定走向；Agent 在各自节点中执行
         return Command(goto=decision.next)
@@ -126,7 +128,7 @@ def create_agent_node(agent: Agent):
     支持上下文传递：后调用的 Agent 能看到前面 Agent 的输出结果。
     新增：Supervisor 层循环检测（输出内容指纹）。
     """
-    async def _node(state: SupervisorState) -> Command[Literal["coordinator", "END"]]:
+    async def _node(state: SupervisorState) -> Command[Literal["coordinator", "end"]]:
         logger.info(f"[SupervisorGraph] 执行 agent={agent.name} | round={state["round_num"] + 1}")
 
         # 复用公共 AgentExecutionEngine（注入多轮历史）
@@ -157,7 +159,7 @@ def create_agent_node(agent: Agent):
                     "output_fingerprints": [fp],
                     "round_num": state["round_num"] + 1,
                 },
-                goto="END",
+                goto="end",
             )
         # --- 循环检测结束 ---
 
@@ -281,6 +283,7 @@ class TeamSupervisorGraph:
         )
         return {
             "final_output": result["final_output"],
+            "output": result["final_output"],  # 与 DomainSystem.ask 的统一结果键兼容
             "history": result["outputs"],
             "called_agents": result["called_agents"],
             "mode": "team_supervisor_graph",

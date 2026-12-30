@@ -57,12 +57,12 @@ class RAGConfig:
 
     def __post_init__(self):
         if self.embedding_dims == 0:
-            defaults = {"bailian": 1536, "ollama": self.ollama_embed_dims}
+            defaults = {"bailian": 1024, "ollama": self.ollama_embed_dims}
             env_dims = os.getenv("EMBEDDING_DIMS")
             if env_dims:
-                self.embedding_dims = _safe_int_env("EMBEDDING_DIMS", defaults.get(self.embedding_provider, 1536))
+                self.embedding_dims = _safe_int_env("EMBEDDING_DIMS", defaults.get(self.embedding_provider, 1024))
             else:
-                self.embedding_dims = defaults.get(self.embedding_provider, 1536)
+                self.embedding_dims = defaults.get(self.embedding_provider, 1024)
 
     def get_embedder(self):
         """获取当前配置的 embedding 实例"""

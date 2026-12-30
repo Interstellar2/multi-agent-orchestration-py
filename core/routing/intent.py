@@ -88,6 +88,9 @@ class IntentClassifier:
             "注意：如果当前问题是对话历史的延续（如省略句、追问），"
             "请根据上下文推断意图，而不仅仅看当前这句话。"
             "如果用户明显切换了话题，请识别新的意图。"
+            "You must respond with a JSON object matching the given schema. "
+            "Example response (all fields are REQUIRED):\n"
+            '{"intent": "employment", "confidence": 0.92, "reason": "用户描述被解雇，属于劳动纠纷"}'
         )
 
         messages = [
@@ -169,6 +172,10 @@ class LegalQueryAnalyzer:
             "重要：如果当前问题是对话历史的延续（如省略句、追问），"
             "请根据上下文推断法域和意图，而不仅仅看当前这句话。"
             "必须以 LegalQueryAnalysis 的 JSON Schema 返回结果。"
+            "Example response (all fields are REQUIRED):\n"
+            '{"intent": "法律咨询", "jurisdictions": ["employment"], "statutes": ["雇佣条例 第57章"], '
+            '"rewritten_query": "不当解雇 无通知期 遣散费 赔偿", "is_cross_domain": false, '
+            '"confidence": 0.9, "reason": "用户描述被解雇，核心为雇佣法域"}'
         )
 
         messages = [

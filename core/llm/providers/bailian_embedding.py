@@ -17,7 +17,10 @@ _cfg = config.providers.get("bailian") or ProviderConfig()
 _api_key = _cfg.api_key or os.getenv("DASHSCOPE_API_KEY", "")
 
 _DEFAULT_MODEL = "text-embedding-v3"
-_API_URL = "https://dashscope.aliyuncs.com/api/v1/embeddings"
+# 百炼原生 /api/v1/embeddings 已下线，统一走 OpenAI 兼容模式
+_API_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
+# text-embedding-v3 兼容模式支持的维度上限为 1024，与 RAGConfig.embedding_dims 保持一致
+_DIMENSIONS = 1024
 
 
 class BailianEmbeddings(Embeddings):
@@ -42,27 +45,27 @@ class BailianEmbeddings(Embeddings):
         }
 
     def _call(self, texts: List[str]) -> List[List[float]]:
-        """调用百炼 embedding API"""
+        """调用百炼 embedding API（OpenAI 兼容格式）"""
         payload = {
             "model": self.model,
-            "input": {"texts": texts},
-            "parameters": {"text_type": "document"},
+            "input": texts,
+            "dimensions": _DIMENSIONS,
         }
         resp = requests.post(_API_URL, headers=self._headers, json=payload, timeout=60)
         resp.raise_for_status()
         data = resp.json()
 
-        if "output" not in data or "embeddings" not in data["output"]:
+        if "data" not in data:
             raise RuntimeError(f"Embedding API 返回异常: {data}")
 
-        # 按 text_index 排序返回
-        embeddings = sorted(data["output"]["embeddings"], key=lambda x: x["text_index"])
+        # 按 index 排序返回
+        embeddings = sorted(data["data"], key=lambda x: x["index"])
         return [e["embedding"] for e in embeddings]
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        """批量嵌入文档。百炼单次最多 25 条，这里自动分批。"""
+        """批量嵌入文档。百炼兼容模式单次最多 10 条，这里自动分批。"""
         all_embeddings = []
-        batch_size = 25
+        batch_size = 10
         for i in range(0, len(texts), batch_size):
             batch = texts[i : i + batch_size]
             all_embeddings.extend(self._call(batch))
@@ -72,13 +75,13 @@ class BailianEmbeddings(Embeddings):
         """嵌入单个查询"""
         payload = {
             "model": self.model,
-            "input": {"texts": [text]},
-            "parameters": {"text_type": "query"},
+            "input": [text],
+            "dimensions": _DIMENSIONS,
         }
         resp = requests.post(_API_URL, headers=self._headers, json=payload, timeout=60)
         resp.raise_for_status()
         data = resp.json()
-        return data["output"]["embeddings"][0]["embedding"]
+        return data["data"][0]["embedding"]
 
 
 # 全局单例

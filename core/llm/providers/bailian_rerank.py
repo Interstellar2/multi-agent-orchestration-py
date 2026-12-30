@@ -1,6 +1,6 @@
 """
 阿里云百炼 Rerank
-使用百炼 gte-rerank 模型对检索结果重排序。
+使用百炼 qwen3-rerank 模型对检索结果重排序（gte-rerank 已下线）。
 
 API 文档: https://help.aliyun.com/zh/model-studio/developer-reference/rerank-api-details
 """
@@ -15,8 +15,8 @@ from core.llm.config import config, ProviderConfig
 _cfg = config.providers.get("bailian") or ProviderConfig()
 _api_key = _cfg.api_key or os.getenv("DASHSCOPE_API_KEY", "")
 
-_DEFAULT_MODEL = "gte-rerank"
-_API_URL = "https://dashscope.aliyuncs.com/api/v1/rerank"
+_DEFAULT_MODEL = "qwen3-rerank"  # gte-rerank 已于 2026-05-30 下线
+_API_URL = "https://dashscope.aliyuncs.com/compatible-api/v1/reranks"
 
 
 class BailianReranker:
@@ -54,21 +54,19 @@ class BailianReranker:
 
         payload = {
             "model": self.model,
-            "input": {
-                "query": query,
-                "documents": documents,
-            },
-            "parameters": {"top_n": min(self.top_n, len(documents)), "return_documents": False},
+            "query": query,
+            "documents": documents,
+            "top_n": min(self.top_n, len(documents)),
         }
         resp = requests.post(_API_URL, headers=self._headers, json=payload, timeout=60)
         resp.raise_for_status()
         data = resp.json()
 
-        if "output" not in data or "results" not in data["output"]:
+        if "results" not in data:
             raise RuntimeError(f"Rerank API 返回异常: {data}")
 
-        results = data["output"]["results"]
         # results 格式: [{"index": 0, "relevance_score": 0.95}, ...]
+        results = data["results"]
         sorted_results = sorted(results, key=lambda x: x["relevance_score"], reverse=True)
         return [(r["index"], r["relevance_score"]) for r in sorted_results]
 

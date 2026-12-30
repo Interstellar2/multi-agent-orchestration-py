@@ -112,19 +112,7 @@ function appendMessage(role, content, events) {
   const chatArea = document.getElementById('chatArea');
   const div = document.createElement('div');
   div.className = 'message message-' + role;
-  const eventsHtml = (events || []).map(e => {
-    const type = e.type || 'start';
-    let text = type;
-    if (type === 'intent') text = `意图: ${e.data.domain} (${(e.data.confidence*100).toFixed(0)}%)`;
-    if (type === 'semantic') text = `语义: ${e.data.intent}`;
-    if (type === 'fastpath') text = `FastPath: ${e.data.domain}`;
-    if (type === 'retrieval') text = `检索: ${e.data.count} 条`;
-    if (type === 'tool_call') text = `工具: ${e.data.tool}`;
-    if (type === 'tool_result') text = `结果: ${e.data.tool}`;
-    if (type === 'done') text = '完成';
-    if (type === 'error') text = '错误';
-    return `<span class="event-tag event-${type}">${text}</span>`;
-  }).join('');
+  const eventsHtml = renderEventTags(events || []);
 
   div.innerHTML = `
     <div class="bubble bubble-${role}">
@@ -233,20 +221,45 @@ async function sendMessage() {
   }
 }
 
+// 统一的事件标签渲染（appendMessage / SSE 更新共用这一份映射）
+function eventTagHtml(e) {
+  const type = e.type || 'start';
+  const d = e.data || {};
+  let text = type;
+  if (type === 'intent') text = `意图: ${d.domain}${d.confidence != null ? ` (${(d.confidence * 100).toFixed(0)}%)` : ''}`;
+  if (type === 'semantic') text = `语义: ${d.intent}`;
+  if (type === 'fastpath') text = `FastPath: ${d.domain || ''}`;
+  if (type === 'retrieval') text = `检索 ${d.count ?? 0} 条`;
+  if (type === 'tool_call') text = `工具: ${d.tool}`;
+  if (type === 'tool_result') text = `结果: ${d.tool}`;
+  if (type === 'single_loop') text = '单循环模式';
+  if (type === 'single_loop_result') text = `法域: ${(d.domains || []).join(',') || '未检索'} | skills: ${(d.skills_loaded || []).join(',') || '无'}`;
+  if (type === 'done') text = '完成';
+  if (type === 'error') text = `错误: ${(d.error || '').slice(0, 60)}`;
+  return `<span class="event-tag event-${type}">${text}</span>`;
+}
+
 function renderEventTags(events) {
-  return events.map(e => {
-    const type = e.type || 'start';
-    let text = type;
-    if (type === 'intent') text = `意图: ${e.data.domain}`;
-    if (type === 'semantic') text = `语义: ${e.data.intent}`;
-    if (type === 'fastpath') text = `FastPath`;
-    if (type === 'retrieval') text = `检索 ${e.data.count} 条`;
-    if (type === 'tool_call') text = `工具: ${e.data.tool}`;
-    if (type === 'tool_result') text = `结果: ${e.data.tool}`;
-    if (type === 'done') text = '完成';
-    if (type === 'error') text = '错误';
-    return `<span class="event-tag event-${type}">${text}</span>`;
-  }).join('');
+  return events.map(eventTagHtml).join('');
+}
+
+// 从后端注册表加载模式列表（新增模式无需再改前端）
+async function fetchModes() {
+  const select = document.getElementById('modeSelect');
+  try {
+    const resp = await fetch(`${API_BASE}/api/modes`);
+    if (!resp.ok) return;
+    const modes = await resp.json();
+    if (!modes.length) return;
+    const current = select.value;
+    select.innerHTML = modes.map(m =>
+      `<option value="${m.name}" title="${m.description}">${m.name}</option>`
+    ).join('');
+    select.value = modes.some(m => m.name === current) ? current
+      : (modes.some(m => m.name === 'semantic') ? 'semantic' : modes[0].name);
+  } catch (e) {
+    console.error('fetch modes error', e);  // 失败时保留 HTML 中的静态选项
+  }
 }
 
 async function init() {
@@ -256,6 +269,7 @@ async function init() {
   }
   renderSessionList();
   await fetchSessions();
+  await fetchModes();
   // 如果当前 session 在服务端有记录但本地无 turns，自动加载详情
   const sess = sessions.find(s => s.id === currentSessionId);
   if (sess && (!sess.turns || !sess.turns.length)) {

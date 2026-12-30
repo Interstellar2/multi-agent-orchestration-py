@@ -11,6 +11,8 @@
 - **资本市场研究助理（独立）**：带金融业务身份的 MCP Agent，直连港交所金融数据
 - **资本市场团队（Supervisor）**：Supervisor 协调 ChatAgent + CapitalMarketAgent，自动路由金融/非金融问题
 
+此外，香港法律域提供 **第八种模式：单主循环 + Skills**（`single_loop`），用于与上述多 Agent 编排做对照实验——把法域路由器折叠为 `load_skill` 工具调用、把 5 个法域子 Agent 折叠为 5 个按需加载的 skill 文件（渐进式披露），详见下文「单主循环 + Skills（对照实验）」。
+
 核心设计：
 - **通用框架** (`core/`)：Agent 基类、LLM 工厂、多种路由/协调模式
 - **业务域** (`domains/`)：垂直业务应用
@@ -243,8 +245,70 @@ result = await system.ask("我被公司无故解雇了", mode="intent")
 # Supervisor 动态协调（适合交叉法域问题，串行上下文传递）
 result = await system.ask("我被公司解雇还欠工资", mode="supervisor")
 
+# 单主循环 + Skills（无路由器/子 Agent，法域路由与检索都在同一主循环内）
+result = await system.ask("我被公司解雇还欠工资", mode="single_loop")
+print(result["domains"], result["skills_loaded"])  # 主循环自行加载的 skill 与检索的法域
+
 print(result["output"])
 ```
+
+---
+
+## 单主循环 + Skills（对照实验）
+
+受 Anthropic《Building agents: When to fold subagents into your main agent loop》启发，香港法律域实现了与多 Agent 编排正面对照的 **single_loop 模式**：把"路由器 + 5 个法域子 Agent"折叠回**一个 Agent、一个 ReAct 主循环**。
+
+### 架构对比
+
+| 环节 | 多 Agent 模式（intent / supervisor / semantic） | 单主循环模式（single_loop） |
+|------|------|------|
+| 法域路由 | 独立 LLM 调用（IntentClassifier / Supervisor 决策） | 主循环内一次 `load_skill` 工具调用 |
+| 法域知识 | 5 个子 Agent 各自的 system_prompt | 5 个 skill 文件（`domains/hk_law/skills/*.md`），短描述常驻、正文按需加载 |
+| RAG 检索 | 子 Agent 内置检索，跨法域靠 Supervisor 串行交接 | 主循环内 `search_legal_knowledge` 工具调用，跨法域直接多域检索 |
+| 上下文 | agent 间靠 `accumulated_outputs` 字符串交接 | 全程单一上下文，无交接 |
+| 输出风格 | 各子 Agent prompt 不同，风格可能漂移 | 统一 system prompt，风格一致 |
+
+### Skill 机制（渐进式披露）
+
+- `core/skills/`：`Skill(name, description, body)` + `SkillRegistry`（支持从 markdown 目录加载，front-matter 写 name/description）
+- 主循环 system prompt 只注入每个 skill 的**一句话描述**；`load_skill` 工具返回完整正文后才进入上下文
+
+### 对比评测
+
+```bash
+# 同一批标注好法域的问题，跑全部模式并输出对比表
+python scripts/benchmark.py
+
+# 只对比 single_loop 与 semantic，指定模型，结果落盘
+python scripts/benchmark.py --modes single_loop semantic --model openai-gpt-4o-mini --out results.json
+```
+
+指标：法域覆盖率、端到端耗时、RAG 检索次数、输出长度。同一模型、同一检索器，保证公平。
+
+### 评测结果（2026-12，qwen-max，7 题含 3 道跨法域）
+
+| 模式 | 法域覆盖率 | 平均耗时 | 平均输出 | 平均检索 |
+|------|-----------|---------|---------|---------|
+| intent | 0.71 | 16.2s | 719ch | 1.0 |
+| semantic | **0.86** | 27.0s | 819ch | 1.3 |
+| supervisor | 0.79 | 23.8s | 868ch | 1.3 |
+| single_loop | 0.79 | **12.7s** | **521ch** | 1.0 |
+
+结论（与原文预测一致）：
+- **single_loop 以约一半的耗时（12.7s vs 27.0s）达到了与 supervisor 相当的法域覆盖率**，且输出最精简——没有 agent 间交接带来的上下文膨胀
+- LLM 调用次数实测（埋点）：single_loop 2 次/题，supervisor 3~4 次，semantic 2~5 次——single_loop 省下的正是路由决策的独立 LLM 往返
+- semantic 覆盖率最高，但其跨法域问题要走“语义分析 + Supervisor 协作”，延迟接近 single_loop 的 2.2 倍
+- 弱模型（qwen-flash）下 single_loop 的检索步骤可能被跳过，覆盖率明显下降（0.50）——单主循环对模型的指令遵循能力更敏感，这是其代价
+
+复现：`python scripts/benchmark.py --model bailian-qwen-max --out results.json`（历史结果见 `scripts/benchmark_results*.json`）
+
+📄 **完整评测报告**（实验设置、逐题明细、弱模型补充实验、结论与复现方法）：[`docs/benchmark_report.md`](docs/benchmark_report.md)
+
+### 已知边界
+
+- 跨法域检索为串行遍历各法域索引（`search_legal_knowledge` 省略 `domain` 参数）；如需优化可新建 all-domain ES 索引
+- 单主循环依赖模型遵循"先检索后回答"的工作流，弱模型可能跳过检索（已在 query 中附加工作流提醒缓解）
+- Fast-Path 法域锁定仅对 intent/semantic 模式生效，single_loop 暂不支持
 
 ---
 
@@ -607,22 +671,34 @@ providers:
 │   ├── llm/
 │   │   ├── config.py           # 配置加载（支持 .env / config.yaml）
 │   │   ├── model_type.py       # 模型枚举
-│   │   ├── factory.py          # LLM 工厂
+│   │   ├── factory.py          # LLM 工厂（返回带调用观测的模型包装）
+│   │   ├── observability.py    # CallRecorder：LLM 调用次数/耗时埋点
 │   │   └── providers/          # 各提供商模型实例
 │   ├── routing/
 │   │   ├── intent.py           # 意图识别
 │   │   ├── condition.py        # 条件路由
 │   │   ├── supervisor.py       # Supervisor 循环版（串行上下文传递）
 │   │   └── supervisor_graph.py # Supervisor LangGraph 版（串行上下文传递）
+│   ├── skills/
+│   │   └── base.py             # Skill + SkillRegistry（渐进式披露，折叠子 Agent prompt）
 │   ├── utils/
 │   │   └── logger.py           # 统一日志（stderr 输出，带颜色）
 │   └── workflows.py            # 七种工作流组合
+├── scripts/
+│   ├── benchmark.py            # 多 Agent vs 单主循环+Skills 对比评测
+│   └── benchmark_results*.json # 历史评测数据
+├── tests/                      # pytest 套件（26 例，全替身，零真实 LLM/ES 依赖）
 ├── mcp_bridge/                 # MCP 协议集成（新增）
 │   └── server/
 │       └── demo_server.py      # FastMCP Demo Server（stdio / sse）
 └── domains/                    # 业务域聚合（与 core/ 对齐）
     ├── hk_law/                 # 香港法律业务应用
     │   ├── main.py             # 法律系统入口（HKLawSystem）
+    │   ├── system_base.py      # DomainSystem 基类（模式注册表分发 + 统一 AskResult）
+    │   ├── modes.py            # 4 种路由模式策略（RouteStrategy 注册表）
+    │   ├── results.py          # AskResult / RouteStep 统一结果模型
+    │   ├── single_loop.py      # 单主循环 + Skills 模式（对照实验）
+    │   ├── skills/             # 5 法域 skill 文件（从原子 Agent prompt 折叠而来）
     │   ├── agents/
     │   │   ├── __init__.py     # 法域配置表 + 工厂（生成 5 个法域 Agent）
     │   │   └── base.py         # 法律 Agent 基类（RAG 检索 + LLM 生成）
@@ -651,12 +727,24 @@ providers:
 |------|------|------|
 | 向量数据库 | **Elasticsearch 8.15** | dense_vector + cosine similarity，支持 kNN 搜索 |
 | Embedding | **百炼 text-embedding-v3** (云端) / **Ollama nomic-embed-text** (本地) | 1536 维 / 768 维，均支持中英双语 |
-| Rerank | **百炼 gte-rerank** (云端) / **本地余弦相似度** (fallback) | 对 ES 召回结果重排序 |
+| Rerank | **百炼 qwen3-rerank** (云端) / **本地余弦相似度** (fallback) | 对 ES 召回结果重排序 |
 | 文本切分 | RecursiveCharacterTextSplitter | chunk_size=800, overlap=100 |
 
 Provider 通过环境变量切换：
 - `EMBEDDING_PROVIDER=bailian\|ollama`
 - `RERANK_PROVIDER=bailian\|local`
+
+---
+
+## 测试
+
+```bash
+python -m pytest tests/ -q
+```
+
+26 个用例覆盖：模式注册表、四模式统一 AskResult 契约（含 fastpath 与跨法域）、
+CallRecorder 埋点（含嵌套上下文与工厂包装）、`/api/modes` 端点、benchmark 指标汇总。
+全部使用 FakeLLM/FakeAgent 替身，不依赖真实 LLM 与 ES，可离线运行。
 
 ---
 
@@ -671,6 +759,7 @@ Provider 通过环境变量切换：
 - fastmcp >= 2.0.0
 - Docker & Docker Compose（用于部署 ES）
 - Ollama（可选，用于本地 Embedding）
+- pytest（运行测试套件）
 
 ---
 
