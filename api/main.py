@@ -12,13 +12,15 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from api.routers import chat, session
+from api.routers import chat, session, stats
+from core.llm.observability import JsonlSink, configure_sink
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期事件"""
-    # 启动时：可以预热连接池、检查 ES 等
+    # 启动时：配置 LLM 调用观测落盘（三维度统计的数据源）
+    configure_sink(JsonlSink("logs/llm_calls.jsonl"))
     yield
     # 关闭时：清理资源
 
@@ -41,6 +43,7 @@ app.add_middleware(
 
 app.include_router(chat.router, prefix="/api", tags=["chat"])
 app.include_router(session.router, prefix="/api", tags=["session"])
+app.include_router(stats.router, prefix="/api", tags=["stats"])
 
 
 @app.get("/health")

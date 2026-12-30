@@ -34,6 +34,7 @@ from typing import Callable, Dict, List, Optional, Set
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.llm.model_type import ModelType
+from core.llm.observability import JsonlSink, configure_sink
 from domains.hk_law.main import HKLawSystem
 from domains.hk_law.results import AskResult
 
@@ -196,6 +197,8 @@ def main() -> None:
         sys.exit(1)
 
     print(f"模型: {model_type.value} | 模式: {args.modes} | 题目数: {len(TEST_CASES)}")
+    # benchmark 产生的调用记录同样落盘，供 /api/stats 三维度统计
+    configure_sink(JsonlSink("logs/llm_calls.jsonl"))
     rows = asyncio.run(benchmark(model_type, args.modes))
     summarize(rows, args.modes)
 

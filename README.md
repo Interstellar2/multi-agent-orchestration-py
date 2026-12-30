@@ -672,7 +672,9 @@ providers:
 │   │   ├── config.py           # 配置加载（支持 .env / config.yaml）
 │   │   ├── model_type.py       # 模型枚举
 │   │   ├── factory.py          # LLM 工厂（返回带调用观测的模型包装）
-│   │   ├── observability.py    # CallRecorder：LLM 调用次数/耗时埋点
+│   │   ├── observability.py    # 三维度调用观测：model/workflow/tenant + Sink 持久化
+│   │   ├── pricing.py          # 模型价格表（成本估算，可运行时覆盖）
+│   │   ├── stats.py            # 三维度聚合统计（p95/成本/错误率）
 │   │   └── providers/          # 各提供商模型实例
 │   ├── routing/
 │   │   ├── intent.py           # 意图识别
@@ -733,6 +735,28 @@ providers:
 Provider 通过环境变量切换：
 - `EMBEDDING_PROVIDER=bailian\|ollama`
 - `RERANK_PROVIDER=bailian\|local`
+
+---
+
+## LLM 调用观测（三维度）
+
+每次 `DomainSystem.ask()` 自动产生带完整标签的调用记录：
+
+| 维度 | 标签 | 说明 |
+|------|------|------|
+| model | model_name / tokens / cost / error / ttft_ms | token 取自供应商 usage_metadata（缺失记 0 不估算）；成本按 `pricing.py` 价格表计算 |
+| workflow | workflow_id / mode / step / session_id | 一次 ask = 一个 workflow_run；step 为 classify/analyze/coordinate/answer 等 |
+| tenant | tenant_id | API 经 `ChatRequest.tenant_id` 传入，缺省 "default" |
+
+持久化与查询：
+- API 启动时自动配置 `JsonlSink` → `logs/llm_calls.jsonl`（benchmark 同样落盘）
+- `GET /api/stats?by=model|mode|step|tenant|session|workflow` 返回分组聚合
+  （调用数、总/平均/p95 耗时、token 总量、估算成本、错误数）
+- `AskResult.metrics` 内含本次调用的 `llm_calls` / `llm_latency_ms` / `workflow_id`；
+  `route_trace` 每步带真实 latency_ms
+
+已知边界：`with_structured_output`（意图/语义分类器）的返回是解析后的对象，
+拿不到 usage，token 记 0、成本记 0（不瞎猜）。
 
 ---
 

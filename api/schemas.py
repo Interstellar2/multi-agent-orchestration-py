@@ -7,6 +7,7 @@ class ChatRequest(BaseModel):
     query: str = Field(..., description="用户问题")
     mode: str = Field(default="semantic", description="路由模式（见 GET /api/modes）")
     session_id: Optional[str] = Field(default=None, description="会话 ID（不传则新建单轮 Stateless）")
+    tenant_id: Optional[str] = Field(default=None, description="租户标识（用于 LLM 调用观测统计）")
     stream: bool = Field(default=True, description="是否启用流式输出（暂未严格区分，默认 SSE 即流式）")
 
 

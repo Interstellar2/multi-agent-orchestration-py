@@ -9,13 +9,14 @@ DomainSystem —— 多法域多 Agent 系统的可复用基类（支持多轮�
   - Fast-Path 法域锁定优化连续追问（仅对 supports_fastpath 的模式生效）
   - 支持 /new 切换会话
 """
+import uuid
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from core.llm.model_type import ModelType
-from core.llm.observability import record_llm_calls
+from core.llm.observability import record_llm_calls, workflow_context
 from core.session import ConversationManager, SessionStore, InMemorySessionStore
 from domains.hk_law.modes import RouteStrategy, build_mode_registry
 from domains.hk_law.results import AskResult
@@ -153,6 +154,7 @@ class DomainSystem(ABC):
         mode: str = "intent",
         session_id: Optional[str] = None,
         event_callback=None,
+        tenant_id: Optional[str] = None,
     ) -> AskResult:
         """
         统一入口（支持多轮对话，返回统一 AskResult）。
@@ -162,6 +164,7 @@ class DomainSystem(ABC):
             mode: 模式名（见 self.modes，如 "intent" / "supervisor" / "semantic" / "single_loop"）
             session_id: 会话 ID（None 表示单轮 Stateless）
             event_callback: 可选的事件回调（用于 SSE 推送）
+            tenant_id: 租户标识（用于 LLM 调用观测三维度统计，缺省 "default"）
         """
         if mode not in self._modes:
             raise ValueError(
@@ -201,25 +204,29 @@ class DomainSystem(ABC):
         if session_id and strategy.supports_fastpath:
             fast_domain = await self.session_manager.check_fast_path_async(session_id, query)
 
-        # 3. 执行当前轮（带 LLM 调用观测）
-        with record_llm_calls() as recorder:
-            if fast_domain and fast_domain in self.domains:
-                logger.info(f"[{self.__class__.__name__}] FastPath 命中 | domain={fast_domain}")
-                await self._emit("fastpath", {"domain": fast_domain})
-                agent = self.get_agent(fast_domain)
-                output = await agent.run(query, history=history)
-                result = AskResult(
-                    mode=f"{mode}_fastpath",
-                    output=output,
-                    hit_domains=[fast_domain],
-                    route_trace=[],
-                    metrics={"fastpath": True},
-                )
-            else:
-                result = await strategy.ask(self, query, history=history)
+        # 3. 执行当前轮（带 LLM 调用观测与 workflow/tenant 上下文）
+        workflow_id = uuid.uuid4().hex[:12]
+        with workflow_context(workflow_id=workflow_id, mode=mode,
+                              session_id=session_id, tenant_id=tenant_id):
+            with record_llm_calls() as recorder:
+                if fast_domain and fast_domain in self.domains:
+                    logger.info(f"[{self.__class__.__name__}] FastPath 命中 | domain={fast_domain}")
+                    await self._emit("fastpath", {"domain": fast_domain})
+                    agent = self.get_agent(fast_domain)
+                    output = await agent.run(query, history=history)
+                    result = AskResult(
+                        mode=f"{mode}_fastpath",
+                        output=output,
+                        hit_domains=[fast_domain],
+                        route_trace=[],
+                        metrics={"fastpath": True},
+                    )
+                else:
+                    result = await strategy.ask(self, query, history=history)
 
         result.metrics["llm_calls"] = len(recorder.records)
         result.metrics["llm_latency_ms"] = round(recorder.total_latency_ms, 1)
+        result.metrics["workflow_id"] = workflow_id
         if fast_domain:
             result.metrics["fastpath"] = True
 

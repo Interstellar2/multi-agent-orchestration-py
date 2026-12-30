@@ -11,10 +11,12 @@ RouteStrategy，由 DomainSystem 的模式注册表统一分发。新增模式 =
 """
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Dict, List, Optional
+import time
 
 from core.routing.intent import IntentClassifier, LegalQueryAnalyzer
 from core.routing.condition import ConditionRouter
 from core.workflows import team_supervisor_graph_workflow
+from core.llm.observability import step_context
 from core.utils.logger import get_logger
 from domains.hk_law.results import AskResult, RouteStep, dedup
 
@@ -59,7 +61,10 @@ class IntentConditionStrategy(RouteStrategy):
             model_type=system.model_type,
         )
         history_text = system.history_to_text(history)
-        intent_result = await classifier.classify(query, history=history_text)
+        t0 = time.perf_counter()
+        with step_context("classify"):
+            intent_result = await classifier.classify(query, history=history_text)
+        classify_ms = (time.perf_counter() - t0) * 1000
         await system.emit("intent", {
             "domain": intent_result.intent,
             "confidence": intent_result.confidence,
@@ -73,7 +78,10 @@ class IntentConditionStrategy(RouteStrategy):
         target = router.route(intent_result.intent)
 
         agent = system.get_agent(target)
-        output = await agent.run(query, history=history)
+        t1 = time.perf_counter()
+        with step_context("answer"):
+            output = await agent.run(query, history=history)
+        answer_ms = (time.perf_counter() - t1) * 1000
 
         return AskResult(
             mode=self.name,
@@ -84,10 +92,10 @@ class IntentConditionStrategy(RouteStrategy):
                     "intent": intent_result.intent,
                     "confidence": intent_result.confidence,
                     "reason": intent_result.reason,
-                }),
+                }, latency_ms=round(classify_ms, 1)),
                 RouteStep(step="route", actor="condition_router",
                           detail={"intent": intent_result.intent, "target": target}),
-                RouteStep(step="answer", actor=target),
+                RouteStep(step="answer", actor=target, latency_ms=round(answer_ms, 1)),
             ],
             confidence=intent_result.confidence,
         )
@@ -103,21 +111,28 @@ class SupervisorStrategy(RouteStrategy):
 
     async def ask(self, system, query, history=None, max_rounds: int = 2, **kwargs) -> AskResult:
         agent_instances = [system.get_agent(d) for d in system.domains]
-        result = await team_supervisor_graph_workflow(
-            query,
-            agents=agent_instances,
-            supervisor_model=system.model_type,
-            max_rounds=max_rounds,
-            history=history,
-            event_callback=system.event_callback,
-        )
+        t0 = time.perf_counter()
+        with step_context("coordinate"):
+            result = await team_supervisor_graph_workflow(
+                query,
+                agents=agent_instances,
+                supervisor_model=system.model_type,
+                max_rounds=max_rounds,
+                history=history,
+                event_callback=system.event_callback,
+            )
+        coord_ms = (time.perf_counter() - t0) * 1000
         called = result.get("called_agents") or []
         trace = [
             RouteStep(step="coordinate", actor="supervisor",
                       detail={"round": h.get("round"), "next": h.get("agent"),
-                              "reason": h.get("reason", "")})
+                              "reason": h.get("reason", "")},
+                      latency_ms=round(coord_ms, 1))
             for h in (result.get("history") or [])
         ]
+        # workflow 整体耗时归入首步（图内细分暂不可得）
+        if trace:
+            trace[0].latency_ms = round(coord_ms, 1)
         return AskResult(
             mode=self.name,
             output=result.get("output") or result.get("final_output") or "",
@@ -142,7 +157,10 @@ class SemanticStrategy(RouteStrategy):
             model_type=system.model_type,
         )
         history_text = system.history_to_text(history)
-        analysis = await analyzer.analyze(query, history=history_text)
+        t0 = time.perf_counter()
+        with step_context("analyze"):
+            analysis = await analyzer.analyze(query, history=history_text)
+        analyze_ms = (time.perf_counter() - t0) * 1000
         await system.emit("semantic", {
             "intent": analysis.intent,
             "jurisdictions": analysis.jurisdictions,
@@ -158,7 +176,7 @@ class SemanticStrategy(RouteStrategy):
             "statutes": analysis.statutes,
             "is_cross_domain": analysis.is_cross_domain,
             "confidence": analysis.confidence,
-        })
+        }, latency_ms=round(analyze_ms, 1))
 
         extra = {
             "intent": analysis.intent,
@@ -173,12 +191,15 @@ class SemanticStrategy(RouteStrategy):
         if not analysis.is_cross_domain and len(analysis.jurisdictions) == 1:
             target = analysis.jurisdictions[0]
             agent = system.get_agent(target)
-            output = await agent.run(
-                query,
-                history=history,
-                rewritten_query=analysis.rewritten_query,
-                statutes=analysis.statutes,
-            )
+            t1 = time.perf_counter()
+            with step_context("answer"):
+                output = await agent.run(
+                    query,
+                    history=history,
+                    rewritten_query=analysis.rewritten_query,
+                    statutes=analysis.statutes,
+                )
+            answer_ms = (time.perf_counter() - t1) * 1000
             return AskResult(
                 mode=self.name,
                 output=output,
@@ -187,7 +208,7 @@ class SemanticStrategy(RouteStrategy):
                     analyze_step,
                     RouteStep(step="route", actor="semantic_router",
                               detail={"routing": "direct", "target": target}),
-                    RouteStep(step="answer", actor=target),
+                    RouteStep(step="answer", actor=target, latency_ms=round(answer_ms, 1)),
                 ],
                 confidence=analysis.confidence,
                 extra=extra,
@@ -205,20 +226,24 @@ class SemanticStrategy(RouteStrategy):
             f"核心意图：{analysis.intent}。\n\n"
             f"[原始问题] {query}"
         )
-        result = await team_supervisor_graph_workflow(
-            enhanced_query,
-            agents=involved_agents,
-            supervisor_model=system.model_type,
-            max_rounds=max_rounds,
-            history=history,
-            event_callback=system.event_callback,
-        )
+        t1 = time.perf_counter()
+        with step_context("coordinate"):
+            result = await team_supervisor_graph_workflow(
+                enhanced_query,
+                agents=involved_agents,
+                supervisor_model=system.model_type,
+                max_rounds=max_rounds,
+                history=history,
+                event_callback=system.event_callback,
+            )
+        coord_ms = (time.perf_counter() - t1) * 1000
         called = result.get("called_agents") or []
         trace = [analyze_step, RouteStep(step="route", actor="semantic_router",
                                          detail={"routing": "supervisor", "involved": involved})]
         trace.extend(
             RouteStep(step="coordinate", actor="supervisor",
-                      detail={"round": h.get("round"), "next": h.get("agent")})
+                      detail={"round": h.get("round"), "next": h.get("agent")},
+                      latency_ms=round(coord_ms, 1))
             for h in (result.get("history") or [])
         )
         return AskResult(
@@ -245,7 +270,10 @@ class SingleLoopStrategy(RouteStrategy):
         if hasattr(agent, "reset_run_stats"):
             agent.reset_run_stats()
 
-        output = await agent.run(query, history=history)
+        t0 = time.perf_counter()
+        with step_context("single_loop"):
+            output = await agent.run(query, history=history)
+        loop_ms = (time.perf_counter() - t0) * 1000
 
         domains = agent.searched_domains if hasattr(agent, "searched_domains") else []
         skills = agent.loaded_skills if hasattr(agent, "loaded_skills") else []
@@ -254,7 +282,8 @@ class SingleLoopStrategy(RouteStrategy):
             trace.append(RouteStep(step="load_skill", actor="load_skill", detail={"skill": s}))
         for d in domains:
             trace.append(RouteStep(step="search", actor=d, detail={"tool": "search_legal_knowledge"}))
-        trace.append(RouteStep(step="answer", actor=getattr(agent, "name", "single_loop")))
+        trace.append(RouteStep(step="answer", actor=getattr(agent, "name", "single_loop"),
+                               latency_ms=round(loop_ms, 1)))
 
         await system.emit("single_loop_result", {"domains": domains, "skills_loaded": skills})
         return AskResult(

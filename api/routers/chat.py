@@ -35,6 +35,7 @@ async def _chat_event_generator(
     query: str,
     mode: str,
     session_id: str,
+    tenant_id: str = None,
 ) -> AsyncGenerator[dict, None]:
     """
     将 DomainSystem.ask 的内部事件桥接到 SSE。
@@ -53,6 +54,7 @@ async def _chat_event_generator(
                 mode=mode,
                 session_id=session_id,
                 event_callback=on_event,
+                tenant_id=tenant_id,
             )
         except Exception as exc:
             task_exception.append(exc)
@@ -113,6 +115,7 @@ async def chat(
             query=req.query,
             mode=req.mode,
             session_id=session_id,
+            tenant_id=req.tenant_id,
         ),
         media_type="text/event-stream",
     )
